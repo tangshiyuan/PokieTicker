@@ -1,4 +1,6 @@
-"""Layer 1: Claude Haiku — 50 articles packed into 1 API call.
+from __future__ import annotations
+
+"""Layer 1: AI article scoring — 50 articles packed into 1 API call.
 
 Strategy:
 1. Local keyword extraction: for long descriptions (>500 chars), extract only
@@ -11,10 +13,8 @@ import json
 import re
 from typing import List, Dict, Any
 
-import anthropic
-
-from backend.config import settings
-from backend.database import get_conn
+from backend.ai import BatchRequest, get_layer_model, get_provider
+from backend.database import ensure_schema, get_conn
 
 MODEL = "claude-haiku-4-5-20251001"
 BATCH_SIZE = 50  # articles per API call
@@ -135,7 +135,8 @@ def process_batch_group(
     symbol: str, articles: List[Dict[str, Any]]
 ) -> Dict[str, int]:
     """Process a group of up to 50 articles in a single API call."""
-    client = anthropic.Anthropic(api_key=settings.anthropic_api_key)
+    provider = get_provider()
+    model = get_layer_model("layer1", provider.name)
     conn = get_conn()
 
     stats = {"processed": 0, "relevant": 0, "irrelevant": 0, "errors": 0}
@@ -143,58 +144,9 @@ def process_batch_group(
     prompt = _build_batch_prompt(symbol, articles)
 
     try:
-        message = client.messages.create(
-            model=MODEL,
-            max_tokens=MAX_OUTPUT_TOKENS,
-            messages=[{"role": "user", "content": prompt}],
-        )
-
-        text = message.content[0].text if message.content else "[]"
-
-        # Parse JSON array
-        start = text.find("[")
-        end = text.rfind("]") + 1
-        if start < 0 or end <= start:
-            stats["errors"] = len(articles)
-            conn.close()
-            return stats
-
-        results = json.loads(text[start:end])
-
-        for item in results:
-            idx = item.get("i")
-            if idx is None or idx >= len(articles):
-                stats["errors"] += 1
-                continue
-
-            art = articles[idx]
-            is_relevant = item.get("r") in ("y", "relevant")
-            relevance = "relevant" if is_relevant else "irrelevant"
-            raw_s = item.get("s", "0")
-            sentiment = {"+": "positive", "-": "negative"}.get(raw_s, "neutral")
-
-            conn.execute(
-                """INSERT OR REPLACE INTO layer1_results
-                   (news_id, symbol, relevance, key_discussion, sentiment,
-                    reason_growth, reason_decrease)
-                   VALUES (?, ?, ?, ?, ?, ?, ?)""",
-                (
-                    art["id"],
-                    symbol,
-                    relevance,
-                    item.get("e", ""),
-                    sentiment,
-                    item.get("u", ""),
-                    item.get("d", ""),
-                ),
-            )
-            stats["processed"] += 1
-            if is_relevant:
-                stats["relevant"] += 1
-            else:
-                stats["irrelevant"] += 1
-
-    except (json.JSONDecodeError, KeyError, anthropic.APIError) as e:
+        text = provider.generate_text(prompt, model=model, max_tokens=MAX_OUTPUT_TOKENS)
+        stats = save_layer1_response(conn, symbol, [a["id"] for a in articles], text)
+    except Exception as e:
         stats["errors"] = len(articles)
         print(f"Batch error for {symbol}: {e}")
 
@@ -236,8 +188,10 @@ def run_layer1(symbol: str, max_articles: int = 10000) -> Dict[str, Any]:
 # === Batch API support (for very large jobs, 50% cheaper) ===
 
 def submit_batch_api(symbol: str, articles: List[Dict[str, Any]]) -> str:
-    """Submit to Anthropic Batch API for async processing."""
-    client = anthropic.Anthropic(api_key=settings.anthropic_api_key)
+    """Submit to the configured provider's Batch API for async processing."""
+    ensure_schema()
+    provider = get_provider()
+    model = get_layer_model("layer1", provider.name)
 
     requests = []
     for i in range(0, len(articles), BATCH_SIZE):
@@ -246,63 +200,58 @@ def submit_batch_api(symbol: str, articles: List[Dict[str, Any]]) -> str:
         prompt = _build_batch_prompt(symbol, chunk)
 
         requests.append(
-            {
-                "custom_id": f"{symbol}|{i}|{chunk_ids}",
-                "params": {
-                    "model": MODEL,
-                    "max_tokens": MAX_OUTPUT_TOKENS,
-                    "messages": [{"role": "user", "content": prompt}],
-                },
-            }
+            BatchRequest(
+                custom_id=f"{symbol}|{i}|{chunk_ids}",
+                prompt=prompt,
+                max_tokens=MAX_OUTPUT_TOKENS,
+            )
         )
 
-    batch = client.messages.batches.create(requests=requests)
+    batch_id = provider.submit_batch(requests, model=model)
 
     conn = get_conn()
     conn.execute(
-        """INSERT INTO batch_jobs (batch_id, symbol, status, total, created_at)
-           VALUES (?, ?, ?, ?, datetime('now'))""",
-        (batch.id, symbol, batch.processing_status, len(articles)),
+        """INSERT INTO batch_jobs (batch_id, symbol, status, provider, model, total, created_at)
+           VALUES (?, ?, ?, ?, ?, ?, datetime('now'))""",
+        (batch_id, symbol, "submitted", provider.name, model, len(articles)),
     )
     conn.commit()
     conn.close()
-    return batch.id
+    return batch_id
 
 
 def check_batch_status(batch_id: str) -> Dict[str, Any]:
     """Check the status of a batch job."""
-    client = anthropic.Anthropic(api_key=settings.anthropic_api_key)
-    batch = client.messages.batches.retrieve(batch_id)
+    ensure_schema()
+    provider_name = get_batch_provider(batch_id)
+    provider = get_provider(provider_name)
+    batch = provider.get_batch_status(batch_id)
 
     conn = get_conn()
     conn.execute(
         "UPDATE batch_jobs SET status = ? WHERE batch_id = ?",
-        (batch.processing_status, batch_id),
+        (batch.status, batch_id),
     )
     conn.commit()
     conn.close()
 
     return {
-        "batch_id": batch.id,
-        "status": batch.processing_status,
-        "request_counts": {
-            "processing": batch.request_counts.processing,
-            "succeeded": batch.request_counts.succeeded,
-            "errored": batch.request_counts.errored,
-            "canceled": batch.request_counts.canceled,
-            "expired": batch.request_counts.expired,
-        },
+        "batch_id": batch.batch_id,
+        "status": batch.status,
+        "request_counts": batch.request_counts,
     }
 
 
 def collect_batch_results(batch_id: str) -> Dict[str, int]:
     """Collect results from a completed batch API job."""
-    client = anthropic.Anthropic(api_key=settings.anthropic_api_key)
+    ensure_schema()
+    provider_name = get_batch_provider(batch_id)
+    provider = get_provider(provider_name)
     conn = get_conn()
 
     stats = {"processed": 0, "relevant": 0, "irrelevant": 0, "errors": 0}
 
-    for result in client.messages.batches.results(batch_id):
+    for result in provider.iter_batch_results(batch_id):
         custom_id = result.custom_id
         parts = custom_id.split("|", 2)
         if len(parts) < 3:
@@ -312,54 +261,14 @@ def collect_batch_results(batch_id: str) -> Dict[str, int]:
         symbol = parts[0]
         article_ids = parts[2].split("|")
 
-        if result.result.type != "succeeded":
+        if result.error:
             stats["errors"] += len(article_ids)
             continue
 
-        message = result.result.message
-        text = message.content[0].text if message.content else "[]"
-
         try:
-            start = text.find("[")
-            end = text.rfind("]") + 1
-            if start < 0 or end <= start:
-                stats["errors"] += len(article_ids)
-                continue
-
-            items = json.loads(text[start:end])
-
-            for item in items:
-                idx = item.get("i")
-                if idx is None or idx >= len(article_ids):
-                    stats["errors"] += 1
-                    continue
-
-                is_relevant = item.get("r") in ("y", "relevant")
-                relevance = "relevant" if is_relevant else "irrelevant"
-                raw_s = item.get("s", "0")
-                sentiment = {"+": "positive", "-": "negative"}.get(raw_s, "neutral")
-
-                conn.execute(
-                    """INSERT OR REPLACE INTO layer1_results
-                       (news_id, symbol, relevance, key_discussion, sentiment,
-                        reason_growth, reason_decrease)
-                       VALUES (?, ?, ?, ?, ?, ?, ?)""",
-                    (
-                        article_ids[idx],
-                        symbol,
-                        relevance,
-                        item.get("e", ""),
-                        sentiment,
-                        item.get("u", ""),
-                        item.get("d", ""),
-                    ),
-                )
-                stats["processed"] += 1
-                if is_relevant:
-                    stats["relevant"] += 1
-                else:
-                    stats["irrelevant"] += 1
-
+            chunk_stats = save_layer1_response(conn, symbol, article_ids, result.text)
+            for key, value in chunk_stats.items():
+                stats[key] += value
         except (json.JSONDecodeError, KeyError):
             stats["errors"] += len(article_ids)
 
@@ -370,3 +279,62 @@ def collect_batch_results(batch_id: str) -> Dict[str, int]:
     conn.commit()
     conn.close()
     return stats
+
+
+def parse_layer1_json(text: str) -> list[dict]:
+    """Extract the compact Layer 1 JSON array from a model response."""
+    start = text.find("[")
+    end = text.rfind("]") + 1
+    if start < 0 or end <= start:
+        raise json.JSONDecodeError("No JSON array in model response", text, 0)
+    parsed = json.loads(text[start:end])
+    if not isinstance(parsed, list):
+        raise json.JSONDecodeError("Layer 1 response is not a JSON array", text, start)
+    return parsed
+
+
+def save_layer1_response(conn, symbol: str, article_ids: list[str], text: str) -> Dict[str, int]:
+    """Parse and persist one Layer 1 packed response."""
+    stats = {"processed": 0, "relevant": 0, "irrelevant": 0, "errors": 0}
+    items = parse_layer1_json(text)
+
+    for item in items:
+        idx = item.get("i")
+        if idx is None or idx >= len(article_ids):
+            stats["errors"] += 1
+            continue
+
+        is_relevant = item.get("r") in ("y", "relevant")
+        relevance = "relevant" if is_relevant else "irrelevant"
+        raw_s = item.get("s", "0")
+        sentiment = {"+": "positive", "-": "negative"}.get(raw_s, "neutral")
+
+        conn.execute(
+            """INSERT OR REPLACE INTO layer1_results
+               (news_id, symbol, relevance, key_discussion, sentiment,
+                reason_growth, reason_decrease)
+               VALUES (?, ?, ?, ?, ?, ?, ?)""",
+            (
+                article_ids[idx],
+                symbol,
+                relevance,
+                item.get("e", ""),
+                sentiment,
+                item.get("u", ""),
+                item.get("d", ""),
+            ),
+        )
+        stats["processed"] += 1
+        if is_relevant:
+            stats["relevant"] += 1
+        else:
+            stats["irrelevant"] += 1
+
+    return stats
+
+
+def get_batch_provider(batch_id: str) -> str:
+    conn = get_conn()
+    row = conn.execute("SELECT provider FROM batch_jobs WHERE batch_id = ?", (batch_id,)).fetchone()
+    conn.close()
+    return row["provider"] if row and row["provider"] else "anthropic"

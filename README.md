@@ -119,6 +119,20 @@ cp .env.example .env
 |-----|-----------------|------|
 | `POLYGON_API_KEY` | [polygon.io](https://polygon.io/) | Free tier |
 | `ANTHROPIC_API_KEY` | [console.anthropic.com](https://console.anthropic.com/) | Pay-as-you-go |
+| `OPENAI_API_KEY` | [platform.openai.com](https://platform.openai.com/) | Separate API billing; ChatGPT Plus/Codex OAuth do not cover API calls |
+| `GEMINI_API_KEY` | [Google AI Studio](https://aistudio.google.com/app/apikey) | Free tier for supported models, with rate limits |
+
+Choose the AI provider in `.env`:
+
+```bash
+AI_PROVIDER=gemini  # or openai, anthropic
+
+# Optional overrides. Leave blank for provider defaults.
+AI_LAYER1_MODEL=
+AI_LAYER2_MODEL=
+```
+
+Gemini is the default provider and is configured free-first: normal calls default to a Flash model, while batch jobs require a Gemini model/project tier that supports Batch API. OpenAI uses the Responses API for direct calls and Batch API for Layer 1 batch jobs. Anthropic remains supported for the original Claude workflow.
 
 ```bash
 # Fetch new OHLC + news
@@ -140,15 +154,15 @@ backend/
   config.py                   # pydantic-settings, loads .env
   database.py                 # 9-table SQLite schema
   bulk_fetch.py               # Bulk download OHLC + news for many tickers
-  batch_submit.py             # Submit Layer 1 to Anthropic Batch API
+  batch_submit.py             # Submit Layer 1 to configured provider Batch API
   batch_collect.py            # Collect Batch API results
   weekly_update.py            # Incremental weekly data update
   polygon/
     client.py                 # Polygon API with retry/backoff
   pipeline/
     layer0.py                 # Rule-based filter (free)
-    layer1.py                 # Claude Haiku batch analysis
-    layer2.py                 # Sonnet on-demand deep analysis
+    layer1.py                 # AI provider batch analysis
+    layer2.py                 # AI provider on-demand deep analysis
     alignment.py              # News -> trading day + forward returns
     similarity.py             # Similar news pattern matching
   ml/
@@ -195,15 +209,15 @@ python -m backend.batch_collect <batch_id>
 | Item | Cost |
 |------|------|
 | Polygon data (free tier) | $0 |
-| Layer 1 Batch API (per 1000 articles) | ~$0.35 |
-| Layer 2 on-demand (per article) | ~$0.003 |
-| Weekly incremental update | ~$1-2 |
+| Layer 1 Batch API | Varies by `AI_PROVIDER`, model, account tier, and batch availability |
+| Layer 2 on-demand | Varies by `AI_PROVIDER` and model |
+| Weekly incremental update | Depends on the provider/model selected |
 
 ## Tech Stack
 
 - **Frontend**: React, TypeScript, Vite, D3.js
 - **Backend**: FastAPI, SQLite (WAL mode), Pydantic
-- **AI**: Claude Haiku 4.5 (batch sentiment), Claude Sonnet (deep analysis)
+- **AI**: Anthropic Claude, OpenAI, or Gemini via configurable provider abstraction
 - **ML**: XGBoost (prediction), cosine similarity (pattern matching)
 - **Data**: Polygon.io REST API
 

@@ -92,6 +92,8 @@ CREATE TABLE IF NOT EXISTS batch_jobs (
     batch_id      TEXT PRIMARY KEY,
     symbol        TEXT,
     status        TEXT,
+    provider      TEXT DEFAULT 'anthropic',
+    model         TEXT,
     total         INTEGER,
     completed     INTEGER DEFAULT 0,
     created_at    TEXT,
@@ -116,10 +118,24 @@ def get_conn() -> sqlite3.Connection:
     return conn
 
 
-def init_db():
+def ensure_schema():
     conn = get_conn()
     conn.executescript(SCHEMA)
+    _ensure_column(conn, "batch_jobs", "provider", "TEXT DEFAULT 'anthropic'")
+    _ensure_column(conn, "batch_jobs", "model", "TEXT")
+    conn.execute("UPDATE batch_jobs SET provider = 'anthropic' WHERE provider IS NULL OR provider = ''")
+    conn.commit()
     conn.close()
+
+
+def _ensure_column(conn: sqlite3.Connection, table: str, column: str, definition: str):
+    columns = {row["name"] for row in conn.execute(f"PRAGMA table_info({table})").fetchall()}
+    if column not in columns:
+        conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {definition}")
+
+
+def init_db():
+    ensure_schema()
     print(f"Database initialized at {settings.database_path}")
 
 

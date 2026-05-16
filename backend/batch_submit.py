@@ -1,19 +1,16 @@
-"""Submit Layer 1 analysis to Anthropic Batch API for top N tickers.
+"""Submit Layer 1 analysis to the configured provider Batch API for top N tickers.
 
 Usage: python -m backend.batch_submit [--top 50]
 """
 
 import json
 import sys
-import time
 from typing import List, Dict, Any
 
-import anthropic
-
-from backend.config import settings
-from backend.database import get_conn
+from backend.ai import BatchRequest, get_layer_model, get_provider
+from backend.database import ensure_schema, get_conn
 from backend.pipeline.layer1 import (
-    get_pending_articles, _build_batch_prompt, BATCH_SIZE, MODEL, MAX_OUTPUT_TOKENS
+    get_pending_articles, _build_batch_prompt, BATCH_SIZE, MAX_OUTPUT_TOKENS
 )
 
 
@@ -57,14 +54,9 @@ def build_batch_requests(
             prompt = _build_batch_prompt(symbol, chunk)
             article_ids = [a["id"] for a in chunk]
 
-            all_requests.append({
-                "custom_id": custom_id,
-                "params": {
-                    "model": MODEL,
-                    "max_tokens": MAX_OUTPUT_TOKENS,
-                    "messages": [{"role": "user", "content": prompt}],
-                },
-            })
+            all_requests.append(
+                BatchRequest(custom_id=custom_id, prompt=prompt, max_tokens=MAX_OUTPUT_TOKENS)
+            )
             mapping[custom_id] = (symbol, article_ids)
 
         print(f"  {symbol}: {len(articles)} articles -> {len(range(0, len(articles), BATCH_SIZE))} requests")
@@ -73,23 +65,24 @@ def build_batch_requests(
 
 
 def submit_batch(requests_list: list, mapping: dict) -> str:
-    """Submit to Anthropic Batch API and save mapping to database."""
-    client = anthropic.Anthropic(api_key=settings.anthropic_api_key)
+    """Submit to the configured provider Batch API and save mapping to database."""
+    ensure_schema()
+    provider = get_provider()
+    model = get_layer_model("layer1", provider.name)
 
-    print(f"\nSubmitting {len(requests_list)} requests to Batch API...")
-    batch = client.messages.batches.create(requests=requests_list)
-    batch_id = batch.id
+    print(f"\nSubmitting {len(requests_list)} requests to {provider.name} Batch API...")
+    batch_id = provider.submit_batch(requests_list, model=model)
     print(f"Batch ID: {batch_id}")
-    print(f"Status: {batch.processing_status}")
+    print("Status: submitted")
 
     # Save batch job
     conn = get_conn()
     total_articles = sum(len(v[1]) for v in mapping.values())
     conn.execute(
         """INSERT OR REPLACE INTO batch_jobs
-           (batch_id, symbol, status, total, created_at)
-           VALUES (?, ?, ?, ?, datetime('now'))""",
-        (batch_id, "multi", batch.processing_status, total_articles),
+           (batch_id, symbol, status, provider, model, total, created_at)
+           VALUES (?, ?, ?, ?, ?, ?, datetime('now'))""",
+        (batch_id, "multi", "submitted", provider.name, model, total_articles),
     )
 
     # Save request mapping
@@ -136,16 +129,15 @@ def main():
 
     total_articles = sum(len(v[1]) for v in mapping.values())
 
-    # Cost estimate
+    # Rough token estimate only; pricing varies by provider/model and account tier.
     est_input_tokens = total_articles * 300
     est_output_tokens = total_articles * 80
-    est_cost = (est_input_tokens / 1_000_000 * 0.5) + (est_output_tokens / 1_000_000 * 2.5)
 
     print(f"\n=== Summary ===")
     print(f"Tickers: {len(symbols)}")
     print(f"Total articles: {total_articles:,}")
     print(f"Batch requests: {len(requests_list)}")
-    print(f"Estimated cost: ~${est_cost:.2f} (Batch API pricing)")
+    print(f"Estimated tokens: ~{est_input_tokens:,} input / ~{est_output_tokens:,} output")
     print()
 
     # Submit
